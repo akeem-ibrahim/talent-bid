@@ -110,3 +110,139 @@
     }))
   )
 )
+
+;; @desc Creates a new auction for talent services
+;; @param title: Auction title (max 100 characters)
+;; @param description: Detailed service description (max 500 characters)
+;; @param category: Service category (max 50 characters)
+;; @param price: Starting price in microSTX
+;; @param blocks: Auction duration in blocks
+;; @returns (response uint uint) Auction ID or error code
+(define-public (create-auction
+    (title (string-ascii 100))
+    (description (string-ascii 500))
+    (category (string-ascii 50))
+    (price uint)
+    (blocks uint)
+  )
+  (let (
+      (auction-id (var-get next-auction-id))
+      (talent-data (map-get? talents tx-sender))
+    )
+    ;; Validate talent registration
+    (asserts! (is-some talent-data) ERR-NOT-AUTHORIZED)
+
+    ;; Validate input fields
+    (asserts! (is-valid-string title) ERR-EMPTY-TITLE)
+    (asserts! (is-valid-string description) ERR-EMPTY-DESCRIPTION)
+    (asserts! (is-valid-string category) ERR-EMPTY-CATEGORY)
+
+    ;; Validate duration and price ranges
+    (asserts!
+      (and (>= blocks MIN-AUCTION-DURATION) (<= blocks MAX-AUCTION-DURATION))
+      ERR-INVALID-DURATION
+    )
+    (asserts! (and (>= price MIN-PRICE) (<= price MAX-PRICE)) ERR-INVALID-PRICE)
+
+    ;; Create auction record
+    (map-set auctions auction-id {
+      talent: tx-sender,
+      title: title,
+      description: description,
+      price: price,
+      end-height: (+ stacks-block-height blocks),
+      highest-bid: price,
+      highest-bidder: none,
+      status: "active",
+      category: category,
+      creation-height: stacks-block-height,
+    })
+
+    (var-set next-auction-id (+ auction-id u1))
+    (ok auction-id)
+  )
+)
+
+;; @desc Places a bid on an active auction with automatic escrow
+;; @param auction-id: Target auction identifier
+;; @param amount: Bid amount in microSTX
+;; @returns (response bool uint) Success boolean or error code
+(define-public (place-bid
+    (auction-id uint)
+    (amount uint)
+  )
+  (let (
+      (auction (unwrap! (map-get? auctions auction-id) ERR-NOT-FOUND))
+      (fee (/ (* amount FEE-RATE) u1000))
+      (min-increment (/ (get highest-bid auction) u20)) ;; 5% minimum increment
+    )
+    ;; Validate auction state
+    (asserts! (check-auction-active auction-id) ERR-AUCTION-NOT-ACTIVE)
+    (asserts! (< stacks-block-height (get end-height auction))
+      ERR-AUCTION-EXPIRED
+    )
+    (asserts! (not (is-eq tx-sender (get talent auction))) ERR-SELF-BIDDING)
+
+    ;; Validate bid amount
+    (asserts! (> amount (+ (get highest-bid auction) min-increment))
+      ERR-INVALID-BID
+    )
+    (asserts! (<= amount (stx-get-balance tx-sender)) ERR-INSUFFICIENT-FUNDS)
+
+    ;; Escrow bid amount and collect fee
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? fee tx-sender CONTRACT-OWNER)))
+
+    ;; Update fee counter
+    (var-set total-fees-collected (+ (var-get total-fees-collected) fee))
+
+    ;; Refund previous highest bidder
+    (match (get highest-bidder auction)
+      prev-bidder (try! (as-contract (stx-transfer? (get highest-bid auction) tx-sender prev-bidder)))
+      true
+    )
+
+    ;; Update auction with new highest bid
+    (ok (map-set auctions auction-id
+      (merge auction {
+        highest-bid: amount,
+        highest-bidder: (some tx-sender),
+      })
+    ))
+  )
+)
+
+;; @desc Completes an auction and transfers payment to talent
+;; @param auction-id: Target auction identifier
+;; @returns (response bool uint) Success boolean or error code
+(define-public (complete-auction (auction-id uint))
+  (let (
+      (auction (unwrap! (map-get? auctions auction-id) ERR-NOT-FOUND))
+      (talent-data (unwrap! (map-get? talents tx-sender) ERR-NOT-FOUND))
+    )
+    ;; Validate auction state and authorization
+    (asserts! (check-auction-active auction-id) ERR-AUCTION-NOT-ACTIVE)
+    (asserts! (>= stacks-block-height (get end-height auction))
+      ERR-AUCTION-NOT-ENDED
+    )
+    (asserts! (is-eq (get talent auction) tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (is-some (get highest-bidder auction)) ERR-INVALID-STATE)
+
+    ;; Transfer escrowed payment to talent
+    (try! (as-contract (stx-transfer? (get highest-bid auction) tx-sender (get talent auction))))
+
+    ;; Update talent statistics
+    (map-set talents tx-sender
+      (merge talent-data {
+        total-earnings: (+ (get total-earnings talent-data) (get highest-bid auction)),
+        auctions-completed: (+ (get auctions-completed talent-data) u1),
+      })
+    )
+
+    ;; Update global statistics
+    (var-set total-auctions-completed (+ (var-get total-auctions-completed) u1))
+
+    ;; Mark auction as completed
+    (ok (map-set auctions auction-id (merge auction { status: "completed" })))
+  )
+)
