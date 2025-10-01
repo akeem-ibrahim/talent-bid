@@ -246,3 +246,49 @@
     (ok (map-set auctions auction-id (merge auction { status: "completed" })))
   )
 )
+
+;; READ-ONLY FUNCTIONS
+
+;; @desc Retrieves auction details by ID
+;; @param auction-id: Auction identifier
+;; @returns (optional auction-data) Auction record or none
+(define-read-only (get-auction (auction-id uint))
+  (map-get? auctions auction-id)
+)
+
+;; @desc Retrieves talent provider information
+;; @param address: Talent provider's principal address
+;; @returns (optional talent-data) Talent record or none
+(define-read-only (get-talent-info (address principal))
+  (map-get? talents address)
+)
+
+;; @desc Retrieves platform-wide statistics
+;; @returns {total-auctions: uint, total-fees: uint}
+(define-read-only (get-contract-stats)
+  {
+    total-auctions: (var-get total-auctions-completed),
+    total-fees: (var-get total-fees-collected),
+  }
+)
+
+;; @desc Checks if an address is registered as talent
+;; @param address: Principal address to check
+;; @returns bool Registration status
+(define-read-only (is-registered (address principal))
+  (is-some (map-get? talents address))
+)
+
+;; @desc Checks if an auction can be completed
+;; @param auction-id: Auction identifier
+;; @returns bool Completion eligibility status
+(define-read-only (can-complete-auction (auction-id uint))
+  (match (map-get? auctions auction-id)
+    auction (and
+      (is-eq (get status auction) "active")
+      (>= stacks-block-height (get end-height auction))
+      (is-some (get highest-bidder auction))
+    )
+    false
+  )
+)
